@@ -1,0 +1,8 @@
+.git
+.gradle
+.idea
+.env*
+build
+books
+uploads
+images

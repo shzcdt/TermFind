@@ -1,0 +1,6 @@
+Index Scan using pages_pkey on pages  (cost=0.29..4135.29 rows=30000 width=371) (actual time=0.018..6.399 rows=30000 loops=1)
+  Buffers: shared hit=3429
+Planning:
+  Buffers: shared hit=14
+Planning Time: 0.087 ms
+Execution Time: 7.353 ms
