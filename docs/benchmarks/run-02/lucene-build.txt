@@ -1,0 +1,1 @@
+2525.664 ms (load pages and build in-memory index)

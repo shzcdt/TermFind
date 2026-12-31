@@ -1,0 +1,7 @@
+Index Scan using uq_pages_book_page on pages  (cost=0.29..538.35 rows=300 width=808) (actual time=0.029..0.110 rows=300 loops=1)
+  Index Cond: (book_id = 1)
+  Buffers: shared hit=40
+Planning:
+  Buffers: shared hit=18
+Planning Time: 0.159 ms
+Execution Time: 0.143 ms
