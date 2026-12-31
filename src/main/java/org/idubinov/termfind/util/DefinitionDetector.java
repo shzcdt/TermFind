@@ -24,10 +24,10 @@ public class DefinitionDetector {
     private static final Pattern SENTENCE_TRIM = Pattern.compile("^\\s+|[\\s.,;:–—-]+$");
 
     public List<DefinitionCandidate> detect(String pageText, int pageNumber) {
-        List<DefinitionCandidate> candidates = new ArrayList<>();
-
         String cleaned = TextCleaner.clean(pageText);
+        if (!CUE_PATTERN.matcher(cleaned).find()) return List.of();
 
+        List<DefinitionCandidate> candidates = new ArrayList<>();
         Matcher matcher = DEFINITION_PATTERN.matcher(cleaned);
 
         while (matcher.find()) {
