@@ -3,9 +3,11 @@ package org.idubinov.termfind.service;
 import org.idubinov.termfind.models.Entry;
 import org.idubinov.termfind.models.Term;
 import org.idubinov.termfind.repositories.EntryRepository;
+import org.idubinov.termfind.repositories.CorpusRepository;
 import org.idubinov.termfind.repositories.TermRepository;
 import org.idubinov.termfind.util.EntryScorer;
 import org.idubinov.termfind.util.TermNormalizer;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -23,57 +25,61 @@ public class EntryService {
     private final EntryRepository entryRepository;
     private final TermRepository termRepository;
 
+    private final CorpusRepository corpus;
+    private final SearchService search;
+
     @Autowired
-    public EntryService(EntryRepository entryRepository, TermRepository termRepository) {
+    public EntryService(EntryRepository entryRepository, TermRepository termRepository,
+                        CorpusRepository corpus, SearchService search) {
         this.entryRepository = entryRepository;
         this.termRepository = termRepository;
+        this.corpus = corpus;
+        this.search = search;
     }
 
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public List<Entry> findNotApprovedEntriesByTerm(String query) {
-        String normalizedQuery = TermNormalizer.normalize(query);
-        return entryRepository.findNotApprovedWithBookByTermNormalizedForm(normalizedQuery);
+        return search.search(query).stream().filter(entry -> !entry.isApproved()).toList();
     }
 
-    /**
-     * Единая точка «что показывать пользователю»: фильтр обрывков, дедуп по тексту,
-     * сортировка (approved первыми, затем по скору, затем по странице).
-     * Используется ботом, REST и отчетом.
-     */
+    /** Reuse the current corpus snapshot for Telegram callbacks, Word and LLM evidence. */
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public List<Entry> presentable(String query) {
-        String normalizedQuery = TermNormalizer.normalize(query);
-        List<Entry> all = entryRepository.findWithBookByTermNormalizedForm(normalizedQuery);
+        return presentable(search.search(query));
+    }
 
+    @Transactional(propagation = Propagation.SUPPORTS, readOnly = true)
+    public List<Entry> presentable(List<Entry> all) {
         Map<String, Entry> deduped = new LinkedHashMap<>();
-        for (Entry e : all) {
+        for (Entry e : all.stream().sorted(Comparator.comparing(Entry::isApproved).reversed()).toList()) {
             if (!EntryScorer.passesFilter(e.getText())) continue;
             deduped.putIfAbsent(EntryScorer.dedupKey(e.getText()), e);
         }
 
         return deduped.values().stream()
                 .sorted(Comparator
-                        .comparing((Entry e) -> e.isApproved())  // approved первыми
+                        .comparing(Entry::isApproved).reversed()  // approved первыми
                         .thenComparing(e -> e.getType() == Entry.EntryType.DEFINITION ? 0 : 1) // определения выше упоминаний
                         .thenComparing(e -> -EntryScorer.score(e.getText(),
                                 e.getType() == Entry.EntryType.DEFINITION))
-                        .thenComparing(Entry::getPageNumber))
+                        .thenComparing(Entry::getPageNumber)
+                        .thenComparing(Entry::getId, Comparator.nullsLast(Comparator.naturalOrder())))
                 .toList();
-    }
-
-    /** Сколько вхождений было отброшено фильтром/дедупом — для честной статистики в отчете. */
-    public int filteredOutCount(String query) {
-        String normalizedQuery = TermNormalizer.normalize(query);
-        List<Entry> all = entryRepository.findWithBookByTermNormalizedForm(normalizedQuery);
-        return all.size() - presentable(query).size();
     }
 
     /** Аппрув отдельного вхождения. Их может быть несколько — до финализации термина. */
     @Transactional
     public boolean approveEntry(Long id) {
         return entryRepository.findById(id).map(entry -> {
-            if (entry.getTerm().isFinalized()) {
+            Term term = termRepository.lockById(entry.getTerm().getId()).orElseThrow();
+            if (term.isFinalized()) {
                 return false; // финализированный термин изменять нельзя
             }
-            entry.setApproved(true);
+            if (!entry.isApproved()) {
+                entry.setApproved(true);
+                term.setSummary(null);
+                corpus.presentationChanged();
+            }
             return true;
         }).orElse(false);
     }
@@ -84,10 +90,11 @@ public class EntryService {
      */
     @Transactional
     public boolean finalizeTerm(Long termId) {
-        return termRepository.findById(termId).map(term -> {
+        return termRepository.lockById(termId).map(term -> {
             entryRepository.deleteByTermIdAndApprovedFalse(termId);
             term.setFinalized(true);
-            termRepository.save(term);
+            term.setSummary(null);
+            corpus.presentationChanged();
             return true;
         }).orElse(false);
     }

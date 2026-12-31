@@ -35,6 +35,13 @@ public class Term {
     @Column(name = "downvotes", nullable = false)
     private int downvotes = 0;
 
+    @Column(name = "indexed_revision", nullable = false)
+    private long indexedRevision = -1;
+
+    public long getIndexedRevision() { return indexedRevision; }
+
+    public void setIndexedRevision(long indexedRevision) { this.indexedRevision = indexedRevision; }
+
     public Term() {
     }
 

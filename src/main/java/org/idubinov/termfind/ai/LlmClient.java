@@ -2,6 +2,8 @@ package org.idubinov.termfind.ai;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
+import java.net.http.HttpClient;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 
@@ -20,6 +22,7 @@ public class LlmClient {
 
     private final RestClient restClient;
     private final String model;
+    private final String baseUrl;
     private final boolean enabled;
     private final boolean visionEnabled;
     private final String visionModel;
@@ -30,16 +33,24 @@ public class LlmClient {
                      @Value("${llm.vision.enabled:false}") boolean visionEnabled,
                      @Value("${llm.vision.model:deepseek-chat}") String visionModel) {
         this.model = model;
+        this.baseUrl = baseUrl;
         this.enabled = apiKey != null && !apiKey.isBlank();
         this.visionEnabled = visionEnabled;
         this.visionModel = visionModel;
-        this.restClient = RestClient.builder()
+        var requests = new JdkClientHttpRequestFactory(HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(3)).build());
+        requests.setReadTimeout(Duration.ofSeconds(45));
+        this.restClient = RestClient.builder().requestFactory(requests)
                 .baseUrl(baseUrl)
                 .defaultHeader("Authorization", "Bearer " + apiKey)
                 .build();
     }
 
     /** false = ключ не задан, нейро-функции отключены. */
+    public String cacheIdentity() {
+        return baseUrl + "\n" + model;
+    }
+
     public boolean isEnabled() {
         return enabled;
     }

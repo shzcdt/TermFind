@@ -5,7 +5,11 @@ import org.idubinov.termfind.models.Entry;
 import org.idubinov.termfind.models.Term;
 import org.idubinov.termfind.repositories.EntryRepository;
 import org.idubinov.termfind.repositories.TermRepository;
-import org.idubinov.termfind.service.CacheService;
+import org.idubinov.termfind.service.LlmAnswerCache;
+import org.idubinov.termfind.service.RedisCache;
+import org.idubinov.termfind.repositories.CorpusRepository;
+import org.springframework.transaction.support.TransactionTemplate;
+import java.util.function.Supplier;
 import org.idubinov.termfind.service.EntryService;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -51,15 +55,20 @@ class SummaryServiceTest {
     void cachesAnswer_secondCallDoesNotHitLlm() {
         LlmClient fake = spy(new FakeLlmClient(true, (s, u) -> "Тензор — это математический объект."));
         EntryService entryService = Mockito.mock(EntryService.class);
-        TermRepository termRepo = Mockito.mock(TermRepository.class);
         Term term = new Term("тензор", "тенз");
-        when(termRepo.findByNormalizedForm("тенз")).thenReturn(Optional.of(term));
         when(entryService.findTermByQuery("тензор")).thenReturn(Optional.of(term));
         when(entryService.presentable("тензор"))
                 .thenReturn(List.of(entry(Entry.EntryType.DEFINITION, 14, "тензором называется величина")));
 
-        SummaryService service = new SummaryService(fake, entryService, termRepo,
-                Mockito.mock(EntryRepository.class), Mockito.mock(CacheService.class));
+        LlmAnswerCache cache = mock(LlmAnswerCache.class);
+        java.util.Map<String, String> cached = new java.util.HashMap<>();
+        when(cache.resolve(anyString(), anyString(), anyString(), any())).thenAnswer(invocation -> {
+            String prompt = invocation.getArgument(2);
+            boolean hit = cached.containsKey(prompt);
+            Supplier<String> generator = invocation.getArgument(3);
+            return new RedisCache.Loaded<>(cached.computeIfAbsent(prompt, ignored -> generator.get()), hit);
+        });
+        SummaryService service = service(fake, entryService, cache);
 
         var first = service.explain("тензор");
         var second = service.explain("тензор");
@@ -70,12 +79,17 @@ class SummaryServiceTest {
         assertTrue(second.get().fromCache());
     }
 
+    private SummaryService service(LlmClient client, EntryService entries, LlmAnswerCache cache) {
+        CorpusRepository corpus = mock(CorpusRepository.class);
+        when(corpus.revision()).thenReturn(new CorpusRepository.Revision(1, 1));
+        return new SummaryService(client, entries, mock(TermRepository.class), mock(EntryRepository.class),
+                cache, corpus, mock(TransactionTemplate.class));
+    }
+
     @Test
     void disabledWithoutApiKey() {
         LlmClient fake = new FakeLlmClient(false, (s, u) -> "не должно вызываться");
-        SummaryService service = new SummaryService(fake,
-                Mockito.mock(EntryService.class), Mockito.mock(TermRepository.class),
-                Mockito.mock(EntryRepository.class), Mockito.mock(CacheService.class));
+        SummaryService service = service(fake, mock(EntryService.class), mock(LlmAnswerCache.class));
         assertFalse(service.isEnabled());
         assertTrue(service.explain("тензор").isEmpty());
     }
@@ -88,8 +102,7 @@ class SummaryServiceTest {
         when(entryService.findTermByQuery("чушь")).thenReturn(Optional.of(term));
         when(entryService.presentable("чушь")).thenReturn(List.of());
 
-        SummaryService service = new SummaryService(fake, entryService, Mockito.mock(TermRepository.class),
-                Mockito.mock(EntryRepository.class), Mockito.mock(CacheService.class));
+        SummaryService service = service(fake, entryService, mock(LlmAnswerCache.class));
         assertTrue(service.explain("чушь").isEmpty());
         assertEquals(0, ((FakeLlmClient) fake).calls);
     }

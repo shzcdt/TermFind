@@ -28,7 +28,7 @@ class AnswerFeedbackServiceTest {
     void setUp() {
         repository = Mockito.mock(AnswerFeedbackRepository.class);
         TermRepository termRepository = Mockito.mock(TermRepository.class);
-        when(termRepository.findById(1L)).thenReturn(Optional.of(new Term("тензор", "тенз")));
+        when(termRepository.lockById(1L)).thenReturn(Optional.of(new Term("тензор", "тенз")));
         service = new AnswerFeedbackService(repository, termRepository);
 
         when(repository.findByUserTelegramIdAndTermIdAndKind(anyLong(), eq(1L), any()))

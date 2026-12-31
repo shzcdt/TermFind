@@ -1,168 +1,110 @@
 package org.idubinov.termfind.ai;
 
 import org.idubinov.termfind.models.Entry;
-import org.idubinov.termfind.models.Term;
+import org.idubinov.termfind.repositories.CorpusRepository;
 import org.idubinov.termfind.repositories.EntryRepository;
 import org.idubinov.termfind.repositories.TermRepository;
-import org.idubinov.termfind.service.CacheService;
 import org.idubinov.termfind.service.EntryService;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import org.idubinov.termfind.service.LlmAnswerCache;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.List;
-import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
-import java.util.function.Function;
 import java.util.stream.Collectors;
 
-/**
- * LLM-слой: RAG-объяснение термина, варианты «Проще»/«Строже», классификация вхождений.
- * LLM получает только наши фрагменты (grounding); всё кэшируется:
- * синтез — в terms.summary, варианты и классификация — в llm_cache.
- */
 @Service
 public class SummaryService {
-
-    private static final Logger log = LoggerFactory.getLogger(SummaryService.class);
-    /** Классифицируем не больше — остальное стоит токенов без пользы для выдачи. */
     private static final int CLASSIFY_LIMIT = 20;
 
-    public record Explanation(String text, String sources, boolean fromCache) {
-    }
+    public record Explanation(String text, String sources, boolean fromCache) {}
+    public record Variant(String text, String sources, boolean fromCache) {}
 
-    public record Variant(String text, String sources, boolean fromCache) {
-    }
+    private final LlmClient llm;
+    private final EntryService entries;
+    private final TermRepository terms;
+    private final EntryRepository repository;
+    private final LlmAnswerCache cache;
+    private final CorpusRepository corpus;
+    private final TransactionTemplate transactions;
 
-    private final LlmClient llmClient;
-    private final EntryService entryService;
-    private final TermRepository termRepository;
-    private final EntryRepository entryRepository;
-    private final CacheService cacheService;
-
-    public SummaryService(LlmClient llmClient, EntryService entryService, TermRepository termRepository,
-                          EntryRepository entryRepository, CacheService cacheService) {
-        this.llmClient = llmClient;
-        this.entryService = entryService;
-        this.termRepository = termRepository;
-        this.entryRepository = entryRepository;
-        this.cacheService = cacheService;
+    public SummaryService(LlmClient llm, EntryService entries, TermRepository terms,
+                          EntryRepository repository, LlmAnswerCache cache,
+                          CorpusRepository corpus, TransactionTemplate transactions) {
+        this.llm = llm;
+        this.entries = entries;
+        this.terms = terms;
+        this.repository = repository;
+        this.cache = cache;
+        this.corpus = corpus;
+        this.transactions = transactions;
     }
 
     public boolean isEnabled() {
-        return llmClient.isEnabled();
+        return llm.isEnabled();
     }
 
-    /**
-     * Объяснение термина. Возвращает кэш, если он есть; иначе вызывает LLM и сохраняет.
-     * @return empty, если данных нет или LLM отключен
-     */
-    @Transactional
     public Optional<Explanation> explain(String query) {
-        if (!llmClient.isEnabled()) return Optional.empty();
+        if (!isEnabled()) return Optional.empty();
+        long revision = corpus.revision().presentation();
+        List<Entry> evidence = entries.presentable(query);
+        if (evidence.isEmpty()) return Optional.empty();
+        var term = entries.findTermByQuery(query).orElse(null);
+        if (term == null) return Optional.empty();
 
-        Optional<Term> termOpt = entryService.findTermByQuery(query);
-        if (termOpt.isEmpty()) return Optional.empty();
-        Term term = termOpt.get();
-
-        if (term.getSummary() != null && !term.getSummary().isBlank()) {
-            return Optional.of(new Explanation(term.getSummary(), sources(query), true));
-        }
-
-        List<Entry> entries = entryService.presentable(query);
-        if (entries.isEmpty()) return Optional.empty();
-
-        String answer = llmClient.complete(TermPromptBuilder.SYSTEM_PROMPT,
-                TermPromptBuilder.build(query, entries));
-
-        term.setSummary(answer);
-        termRepository.save(term);
-        log.info("Сгенерировано нейро-объяснение для термина «{}»", query);
-        return Optional.of(new Explanation(answer, sources(query), false));
+        String system = TermPromptBuilder.SYSTEM_PROMPT;
+        String prompt = TermPromptBuilder.build(query, evidence);
+        var answer = cache.resolve(llm.cacheIdentity(), system, prompt, () -> llm.complete(system, prompt));
+        transactions.executeWithoutResult(status -> terms.lockById(term.getId()).ifPresent(locked -> {
+            if (corpus.revision().presentation() == revision && locked.getIndexedRevision() == term.getIndexedRevision()) {
+                locked.setSummary(answer.value());
+            }
+        }));
+        return Optional.of(new Explanation(answer.value(), sources(evidence), answer.hit()));
     }
 
-    private String sources(String query) {
-        List<Entry> entries = entryService.presentable(query);
-        return entries.stream()
+    public Optional<Variant> variant(String query, boolean stricter) {
+        if (!isEnabled()) return Optional.empty();
+        List<Entry> evidence = entries.presentable(query);
+        if (evidence.isEmpty()) return Optional.empty();
+
+        String system = stricter ? TermPromptBuilder.STRICTER_PROMPT : TermPromptBuilder.SIMPLER_PROMPT;
+        String prompt = TermPromptBuilder.build(query, evidence);
+        var answer = cache.resolve(llm.cacheIdentity(), system, prompt, () -> llm.complete(system, prompt));
+        return Optional.of(new Variant(answer.value(), sources(evidence), answer.hit()));
+    }
+
+    public int classifyTerm(String query) {
+        if (!isEnabled()) return 0;
+        List<Entry> evidence = entries.presentable(query).stream().limit(CLASSIFY_LIMIT).toList();
+        if (evidence.isEmpty()) return 0;
+
+        String system = TermPromptBuilder.CLASSIFY_PROMPT;
+        String prompt = TermPromptBuilder.buildNumbered(query, evidence);
+        var answer = cache.resolve(llm.cacheIdentity(), system, prompt, () -> llm.complete(system, prompt));
+        List<Long> ids = evidence.stream().map(Entry::getId).toList();
+        var marks = ClassificationParser.parse(answer.value());
+        transactions.executeWithoutResult(status -> {
+            var managed = repository.findAllById(ids).stream().collect(Collectors.toMap(Entry::getId, entry -> entry));
+            for (var mark : marks) {
+                int index = mark.index() - 1;
+                if (index >= 0 && index < ids.size()) {
+                    Entry entry = managed.get(ids.get(index));
+                    if (entry != null) {
+                        entry.setLlmType(mark.type());
+                        entry.setLlmScore((double) mark.score());
+                    }
+                }
+            }
+        });
+        return evidence.size();
+    }
+
+    private String sources(List<Entry> evidence) {
+        return evidence.stream()
                 .map(e -> e.getBook().getTitle() + ", стр. " + e.getPageNumber())
                 .distinct()
                 .limit(10)
-                .reduce((a, b) -> a + "; " + b)
-                .orElse("");
-    }
-
-    /** Сброс кэша при финализации термина (данные изменились). */
-    @Transactional
-    public void invalidateCache(Long termId) {
-        termRepository.findById(termId).ifPresent(t -> {
-            t.setSummary(null);
-            termRepository.save(t);
-        });
-    }
-
-    /**
-     * Вариант объяснения: 💡 Проще (первокурсник, аналогии) или 🔬 Строже (формулы, формально).
-     * Ключ кэша: term + bookIds + promptType.
-     */
-    @Transactional
-    public Optional<Variant> variant(String termName, boolean stricter) {
-        if (!llmClient.isEnabled()) return Optional.empty();
-        List<Entry> entries = entryService.presentable(termName);
-        if (entries.isEmpty()) return Optional.empty();
-
-        List<Long> bookIds = entries.stream().map(e -> e.getBook().getId()).distinct().toList();
-        String key = cacheService.keyFor(termName, bookIds, stricter ? "stricter" : "simpler");
-        Optional<String> cached = cacheService.get(key);
-        if (cached.isPresent()) {
-            return Optional.of(new Variant(cached.get(), sources(termName), true));
-        }
-
-        String system = stricter ? TermPromptBuilder.STRICTER_PROMPT : TermPromptBuilder.SIMPLER_PROMPT;
-        String answer = llmClient.complete(system, TermPromptBuilder.build(termName, entries));
-        cacheService.put(key, answer);
-        log.info("Сгенерирован вариант {} для «{}»", stricter ? "Строже" : "Проще", termName);
-        return Optional.of(new Variant(answer, sources(termName), false));
-    }
-
-    /**
-     * LLM-классификация presentable-вхождений (DEFINITION/USAGE/NOISE + уверенность).
-     * Результат пишется в entries.llm_type/llm_score; сам ответ кэшируется.
-     * @return сколько вхождений отправлено на классификацию
-     */
-    @Transactional
-    public int classifyTerm(String termName) {
-        if (!llmClient.isEnabled()) return 0;
-        List<Entry> presentable = entryService.presentable(termName).stream()
-                .limit(CLASSIFY_LIMIT)
-                .toList();
-        if (presentable.isEmpty()) return 0;
-
-        // перечитываем managed-копии: detached-сущности не сохранятся через dirty checking
-        List<Long> ids = presentable.stream().map(Entry::getId).toList();
-        Map<Long, Entry> byId = entryRepository.findAllById(ids).stream()
-                .collect(Collectors.toMap(Entry::getId, Function.identity()));
-        List<Entry> entries = ids.stream().map(byId::get).filter(Objects::nonNull).toList();
-        if (entries.isEmpty()) return 0;
-
-        List<Long> bookIds = entries.stream().map(e -> e.getBook().getId()).distinct().toList();
-        String key = cacheService.keyFor(termName, bookIds, "classify");
-        String answer = cacheService.get(key).orElseGet(() -> {
-            String fresh = llmClient.complete(TermPromptBuilder.CLASSIFY_PROMPT,
-                    TermPromptBuilder.buildNumbered(termName, entries));
-            cacheService.put(key, fresh);
-            return fresh;
-        });
-
-        for (ClassificationParser.Mark mark : ClassificationParser.parse(answer)) {
-            int index = mark.index() - 1;
-            if (index >= 0 && index < entries.size()) {
-                entries.get(index).setLlmType(mark.type());
-                entries.get(index).setLlmScore((double) mark.score());
-            }
-        }
-        log.info("Классифицированы вхождения «{}»: {}", termName, entries.size());
-        return entries.size();
+                .collect(Collectors.joining("; "));
     }
 }

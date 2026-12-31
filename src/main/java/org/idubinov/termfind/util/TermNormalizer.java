@@ -2,28 +2,34 @@ package org.idubinov.termfind.util;
 
 import org.tartarus.snowball.ext.russianStemmer;
 
+import java.util.Locale;
+import java.util.regex.Pattern;
+
 public class TermNormalizer {
 
-    private static final russianStemmer STEMMER = new russianStemmer();
+    private static final ThreadLocal<russianStemmer> STEMMER = ThreadLocal.withInitial(russianStemmer::new);
+    private static final Pattern EDGES = Pattern.compile("^[^а-яa-z0-9]+|[^а-яa-z0-9]+$");
+    private static final Pattern WHITESPACE = Pattern.compile("\\s+");
 
     public static String normalize(String text){
         if (text == null || text.isBlank()) return "";
 
-        String[] words = text.toLowerCase().trim().split("\\s+");
+        String[] words = WHITESPACE.split(text.toLowerCase(Locale.ROOT).trim());
         StringBuilder result = new StringBuilder();
 
+        russianStemmer stemmer = STEMMER.get();
         for (String word : words) {
             if (word.length() <= 2){
                 result.append(word).append(" ");
                 continue;
             }
 
-            word = word.replaceAll("^[^а-яa-z0-9]+|[^а-яa-z0-9]+$", "");
+            word = EDGES.matcher(word).replaceAll("");
 
             if (!word.isEmpty()){
-                STEMMER.setCurrent(word);
-                if (STEMMER.stem()){
-                    result.append(STEMMER.getCurrent()).append(" ");
+                stemmer.setCurrent(word);
+                if (stemmer.stem()){
+                    result.append(stemmer.getCurrent()).append(" ");
                 } else {
                     result.append(word).append(" ");
                 }

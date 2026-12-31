@@ -32,7 +32,7 @@ class FeedbackServiceTest {
         termRepository = Mockito.mock(TermRepository.class);
         service = new FeedbackService(feedbackRepository, termRepository);
         term = new Term("тензор", "тенз");
-        when(termRepository.findById(1L)).thenReturn(Optional.of(term));
+        when(termRepository.lockById(1L)).thenReturn(Optional.of(term));
         when(feedbackRepository.findByUserTelegramIdAndTermId(anyLong(), eq(1L))).thenReturn(Optional.empty());
         when(feedbackRepository.countByTermIdAndHelpful(eq(1L), eq(true))).thenReturn(1);
         when(feedbackRepository.countByTermIdAndHelpful(eq(1L), eq(false))).thenReturn(0);

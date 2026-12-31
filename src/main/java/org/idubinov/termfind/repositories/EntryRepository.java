@@ -18,13 +18,8 @@ public interface EntryRepository extends JpaRepository<Entry, Long> {
      */
     @Query("select e from Entry e join fetch e.term join fetch e.book " +
             "where e.term.normalizedForm = :normalizedForm " +
-            "order by e.type asc, e.pageNumber asc")
+            "order by e.type asc, e.pageNumber asc, e.id asc")
     List<Entry> findWithBookByTermNormalizedForm(@Param("normalizedForm") String normalizedForm);
-
-    @Query("select e from Entry e join fetch e.term join fetch e.book " +
-            "where e.term.normalizedForm = :normalizedForm and e.approved = false " +
-            "order by e.type asc, e.pageNumber asc")
-    List<Entry> findNotApprovedWithBookByTermNormalizedForm(@Param("normalizedForm") String normalizedForm);
 
     /** Финализация: удалить все неподтвержденные вхождения термина. Требует транзакции. */
     void deleteByTermIdAndApprovedFalse(Long termId);

@@ -1,11 +1,3 @@
--- Справочный дамп схемы «ФизТех-Термины» для PostgreSQL.
--- Фактически схемой управляет Hibernate (ddl-auto=update); файл — для ручного
--- создания БД и сверки структуры. Синхронизируется вручную при изменении модели.
---   createdb termfind
---   psql -d termfind -f schema.sql
---
--- Последняя синхронизация: Фаза A (2026-09-29). План развития — docs/SPEC.md.
-
 CREATE TABLE IF NOT EXISTS books (
     id           BIGSERIAL PRIMARY KEY,
     title        VARCHAR(255) NOT NULL,
@@ -38,7 +30,7 @@ CREATE TABLE IF NOT EXISTS entries (
     entry_type   VARCHAR(16) NOT NULL CHECK (entry_type IN ('DEFINITION', 'MENTION')),
     approved     BOOLEAN NOT NULL DEFAULT FALSE,
     llm_type     VARCHAR(16),             -- DEFINITION | USAGE | NOISE (Фаза C)
-    llm_score    REAL
+    llm_score    DOUBLE PRECISION
 );
 
 CREATE TABLE IF NOT EXISTS users (
@@ -60,6 +52,62 @@ CREATE TABLE IF NOT EXISTS book_subjects (
     PRIMARY KEY (book_id, subject_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_terms_normalized ON terms (normalized_form);
 CREATE INDEX IF NOT EXISTS idx_entries_term ON entries (term_id);
 CREATE INDEX IF NOT EXISTS idx_entries_book_page ON entries (book_id, page_number);
+
+CREATE TABLE pages (
+    id BIGSERIAL PRIMARY KEY,
+    book_id BIGINT NOT NULL REFERENCES books (id),
+    page_number INTEGER NOT NULL,
+    cleaned_text TEXT NOT NULL,
+    CONSTRAINT uq_pages_book_page UNIQUE (book_id, page_number)
+);
+
+CREATE TABLE book_requests (
+    id BIGSERIAL PRIMARY KEY,
+    user_telegram_id BIGINT NOT NULL,
+    subject_id BIGINT NOT NULL REFERENCES subjects (id),
+    file_hash VARCHAR(255) NOT NULL,
+    pdf_path VARCHAR(255) NOT NULL,
+    title VARCHAR(255),
+    author VARCHAR(255),
+    status VARCHAR(255) NOT NULL CHECK (status IN ('PENDING','APPROVED','REJECTED')),
+    admin_comment VARCHAR(255),
+    created_at TIMESTAMP NOT NULL
+);
+
+CREATE TABLE feedback (
+    id BIGSERIAL PRIMARY KEY,
+    user_telegram_id BIGINT NOT NULL,
+    term_id BIGINT NOT NULL REFERENCES terms (id),
+    is_helpful BOOLEAN NOT NULL,
+    created_at TIMESTAMP NOT NULL,
+    CONSTRAINT uq_feedback_user_term UNIQUE (user_telegram_id, term_id)
+);
+
+CREATE TABLE answer_feedback (
+    id BIGSERIAL PRIMARY KEY,
+    user_telegram_id BIGINT NOT NULL,
+    term_id BIGINT NOT NULL REFERENCES terms (id),
+    kind VARCHAR(255) NOT NULL CHECK (kind IN ('EXPLAIN','SIMPLER','STRICTER')),
+    is_helpful BOOLEAN NOT NULL,
+    created_at TIMESTAMP NOT NULL,
+    CONSTRAINT uq_answer_feedback UNIQUE (user_telegram_id, term_id, kind)
+);
+
+CREATE TABLE images (
+    id BIGSERIAL PRIMARY KEY,
+    book_id BIGINT NOT NULL REFERENCES books (id),
+    page_number INTEGER NOT NULL,
+    image_path VARCHAR(255) NOT NULL,
+    source VARCHAR(255) NOT NULL,
+    description TEXT,
+    CONSTRAINT uq_images_book_page UNIQUE (book_id, page_number)
+);
+
+CREATE TABLE llm_cache (
+    key VARCHAR(64) PRIMARY KEY,
+    value TEXT NOT NULL,
+    created_at TIMESTAMP NOT NULL,
+    expires_at TIMESTAMP NOT NULL
+);

@@ -11,10 +11,9 @@ import org.idubinov.termfind.models.Subject;
 import org.idubinov.termfind.repositories.BookRepository;
 import org.idubinov.termfind.repositories.BookRequestRepository;
 import org.idubinov.termfind.repositories.BookSubjectRepository;
-import org.idubinov.termfind.repositories.EntryRepository;
-import org.idubinov.termfind.repositories.PageRepository;
+import org.idubinov.termfind.repositories.CorpusRepository;
+import org.idubinov.termfind.repositories.IndexingJobRepository;
 import org.idubinov.termfind.repositories.SubjectRepository;
-import org.idubinov.termfind.repositories.TermRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -45,8 +44,7 @@ class BookServiceTest {
         subjectRepository = Mockito.mock(SubjectRepository.class);
         service = new BookService(bookRepository, bookRequestRepository,
                 Mockito.mock(BookSubjectRepository.class), subjectRepository,
-                Mockito.mock(PageRepository.class), Mockito.mock(TermRepository.class),
-                Mockito.mock(EntryRepository.class));
+                Mockito.mock(CorpusRepository.class), Mockito.mock(IndexingJobRepository.class));
     }
 
     /** PDF с английским текстом (Standard14 не умеет кириллицу). */
