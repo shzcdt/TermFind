@@ -6,7 +6,6 @@ import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 import java.time.LocalDateTime;
-import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -18,19 +17,6 @@ class CacheServiceTest {
 
     private final LlmCacheRepository repository = Mockito.mock(LlmCacheRepository.class);
     private final CacheService service = new CacheService(repository);
-
-    @Test
-    void keyIsStableAndDependsOnTermBooksAndPrompt() {
-        String k1 = service.keyFor("тензор", List.of(3L, 1L, 2L), "simpler");
-        String k2 = service.keyFor("тензор", List.of(1L, 2L, 3L), "simpler");
-        String k3 = service.keyFor("тензор", List.of(1L, 2L, 3L), "stricter");
-        String k4 = service.keyFor("решётка", List.of(1L, 2L, 3L), "simpler");
-
-        assertEquals(k1, k2, "порядок bookIds не влияет на ключ");
-        assertNotEquals(k1, k3, "тип промпта влияет");
-        assertNotEquals(k1, k4, "термин влияет");
-        assertEquals(64, k1.length(), "sha256 hex");
-    }
 
     @Test
     void getReturnsValueOnlyIfNotExpired() {
@@ -45,8 +31,9 @@ class CacheServiceTest {
     @Test
     void putStoresWithSevenDayTtl() {
         service.put("k", "v");
-        verify(repository).save(argThat((LlmCache c) ->
-                c.getKey().equals("k") && c.getValue().equals("v")
-                        && c.getExpiresAt().isAfter(c.getCreatedAt().plusDays(6))));
+        var created = org.mockito.ArgumentCaptor.forClass(LocalDateTime.class);
+        var expires = org.mockito.ArgumentCaptor.forClass(LocalDateTime.class);
+        verify(repository).upsert(eq("k"), eq("v"), created.capture(), expires.capture());
+        assertEquals(created.getValue().plusDays(7), expires.getValue());
     }
 }

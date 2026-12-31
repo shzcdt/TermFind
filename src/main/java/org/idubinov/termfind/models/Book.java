@@ -16,7 +16,7 @@ public class Book {
     @Column(name = "title", nullable = false)
     private String title;
 
-    @Column(name = "pdf_path")
+    @Column(name = "pdf_path", length = 1024)
     private String pdfPath;
 
     @Column(name = "total_pages")

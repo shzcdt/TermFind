@@ -1,0 +1,17 @@
+Limit  (cost=282.97..283.15 rows=75 width=387) (actual time=3.094..3.106 rows=75 loops=1)
+  Buffers: shared hit=78
+  ->  Sort  (cost=282.97..283.15 rows=75 width=387) (actual time=3.092..3.097 rows=75 loops=1)
+        Sort Key: (ts_rank_cd(search_vector, '''полупроводник'''::tsquery)) DESC, book_id, page_number
+        Sort Method: quicksort  Memory: 100kB
+        Buffers: shared hit=78
+        ->  Bitmap Heap Scan on pages p  (cost=13.19..280.63 rows=75 width=387) (actual time=0.092..2.991 rows=75 loops=1)
+              Recheck Cond: (search_vector @@ '''полупроводник'''::tsquery)
+              Heap Blocks: exact=75
+              Buffers: shared hit=78
+              ->  Bitmap Index Scan on idx_pages_search_vector  (cost=0.00..13.17 rows=75 width=0) (actual time=0.045..0.045 rows=75 loops=1)
+                    Index Cond: (search_vector @@ '''полупроводник'''::tsquery)
+                    Buffers: shared hit=3
+Planning:
+  Buffers: shared hit=1
+Planning Time: 0.226 ms
+Execution Time: 3.240 ms

@@ -3,37 +3,31 @@ package org.idubinov.termfind.service;
 import org.idubinov.termfind.models.Book;
 import org.idubinov.termfind.models.BookRequest;
 import org.idubinov.termfind.models.BookSubject;
-import org.idubinov.termfind.models.Entry;
-import org.idubinov.termfind.models.Page;
 import org.idubinov.termfind.models.Subject;
-import org.idubinov.termfind.models.Term;
 import org.idubinov.termfind.repositories.BookRepository;
+import org.idubinov.termfind.repositories.CorpusRepository;
+import org.idubinov.termfind.repositories.IndexingJobRepository;
 import org.idubinov.termfind.repositories.BookRequestRepository;
 import org.idubinov.termfind.repositories.BookSubjectRepository;
-import org.idubinov.termfind.repositories.EntryRepository;
-import org.idubinov.termfind.repositories.PageRepository;
 import org.idubinov.termfind.repositories.SubjectRepository;
-import org.idubinov.termfind.repositories.TermRepository;
-import org.idubinov.termfind.util.DefinitionDetector;
 import org.idubinov.termfind.util.PdfTextExtractor;
-import org.idubinov.termfind.util.TextCleaner;
-import org.idubinov.termfind.util.TocExtractor;
-import org.idubinov.termfind.util.TermNormalizer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.http.HttpStatus;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.NoSuchElementException;
+import java.util.concurrent.Semaphore;
 
 /**
  * Конвейер книг: заявка (дедуп по SHA-256 + проверка на скан) → одобрение админом
@@ -42,38 +36,39 @@ import java.util.List;
  */
 @Service
 public class BookService {
+    public static final class RequestConflict extends RuntimeException {
+        public RequestConflict(String message) {
+            super(message);
+        }
+    }
+
 
     private static final Logger log = LoggerFactory.getLogger(BookService.class);
     /** Из первой трёх страниц: меньше символов — перед нами скан без текстового слоя. */
     private static final int SCAN_CHECK_MIN_CHARS = 100;
     private static final int SCAN_CHECK_PAGES = 3;
 
-    public record RequestOutcome(boolean ok, String message, BookRequest request, String subjectName) {
-    }
-
-    public record ExtractionStats(int pages, int definitions, boolean tocFound) {
+    public record RequestOutcome(boolean ok, String message, BookRequest request, String subjectName, HttpStatus status) {
     }
 
     private final BookRepository bookRepository;
     private final BookRequestRepository bookRequestRepository;
     private final BookSubjectRepository bookSubjectRepository;
     private final SubjectRepository subjectRepository;
-    private final PageRepository pageRepository;
-    private final TermRepository termRepository;
-    private final EntryRepository entryRepository;
+    private final CorpusRepository corpus;
+    private final IndexingJobRepository jobs;
     private final PdfTextExtractor pdfTextExtractor = new PdfTextExtractor();
-    private final DefinitionDetector definitionDetector = new DefinitionDetector();
+    private final Semaphore preflightSlots = new Semaphore(2);
 
     public BookService(BookRepository bookRepository, BookRequestRepository bookRequestRepository,
                        BookSubjectRepository bookSubjectRepository, SubjectRepository subjectRepository,
-                       PageRepository pageRepository, TermRepository termRepository, EntryRepository entryRepository) {
+                       CorpusRepository corpus, IndexingJobRepository jobs) {
         this.bookRepository = bookRepository;
         this.bookRequestRepository = bookRequestRepository;
         this.bookSubjectRepository = bookSubjectRepository;
         this.subjectRepository = subjectRepository;
-        this.pageRepository = pageRepository;
-        this.termRepository = termRepository;
-        this.entryRepository = entryRepository;
+        this.corpus = corpus;
+        this.jobs = jobs;
     }
 
     /** Заявка на книгу: дедуп по хешу, проверка «не скан», сохранение в book_requests. */
@@ -81,119 +76,88 @@ public class BookService {
     public RequestOutcome createRequest(long userTelegramId, long subjectId, Path pdfPath, String displayFileName) {
         String hash;
         try {
+            if (Files.size(pdfPath) > PdfTextExtractor.MAX_BYTES) {
+                return new RequestOutcome(false, "Файл больше 20 МБ", null, null, HttpStatus.PAYLOAD_TOO_LARGE);
+            }
             hash = sha256(pdfPath);
         } catch (IOException e) {
-            return new RequestOutcome(false, "Не удалось прочитать файл", null, null);
+            return new RequestOutcome(false, "Не удалось прочитать файл", null, null, HttpStatus.BAD_REQUEST);
         }
 
         if (bookRepository.findByFileHash(hash).isPresent()) {
-            return new RequestOutcome(false, "Эта книга уже есть в базе 📚", null, null);
+            return new RequestOutcome(false, "Эта книга уже есть в базе 📚", null, null, HttpStatus.CONFLICT);
         }
         if (bookRequestRepository.existsByFileHashAndStatus(hash, BookRequest.Status.PENDING)) {
-            return new RequestOutcome(false, "Такая книга уже на рассмотрении ⏳", null, null);
+            return new RequestOutcome(false, "Такая книга уже на рассмотрении ⏳", null, null, HttpStatus.CONFLICT);
         }
 
+        if (!preflightSlots.tryAcquire()) {
+            return new RequestOutcome(false, "Сервис проверки PDF занят", null, null, HttpStatus.SERVICE_UNAVAILABLE);
+        }
         PdfTextExtractor.BookText bookText;
         try {
-            bookText = pdfTextExtractor.extract(pdfPath.toFile());
+            bookText = pdfTextExtractor.extract(pdfPath.toFile(), SCAN_CHECK_PAGES);
         } catch (Exception e) {
             log.warn("Не удалось распарсить PDF от пользователя {}: {}", userTelegramId, e.getMessage());
-            return new RequestOutcome(false, "Файл не читается как PDF 😕", null, null);
+            return new RequestOutcome(false, "Файл не читается как PDF 😕", null, null, HttpStatus.UNPROCESSABLE_ENTITY);
+        } finally {
+            preflightSlots.release();
         }
         int firstPagesChars = bookText.pages().stream()
                 .limit(SCAN_CHECK_PAGES)
                 .mapToInt(p -> p.text() == null ? 0 : p.text().length())
                 .sum();
         if (firstPagesChars < SCAN_CHECK_MIN_CHARS) {
-            return new RequestOutcome(false, "Похоже, это скан без текстового слоя — пока не поддерживается 🙈", null, null);
+            return new RequestOutcome(false, "Похоже, это скан без текстового слоя — пока не поддерживается 🙈", null, null, HttpStatus.UNPROCESSABLE_ENTITY);
         }
 
         Subject subject = subjectRepository.findById(subjectId).orElse(null);
         if (subject == null) {
-            return new RequestOutcome(false, "Предмет не найден", null, null);
+            return new RequestOutcome(false, "Предмет не найден", null, null, HttpStatus.NOT_FOUND);
+        }
+
+        corpus.lockUpload(hash);
+        if (bookRepository.findByFileHash(hash).isPresent()
+                || bookRequestRepository.existsByFileHashAndStatus(hash, BookRequest.Status.PENDING)) {
+            return new RequestOutcome(false, "Эта книга уже загружена", null, null, HttpStatus.CONFLICT);
         }
 
         BookRequest request = new BookRequest(userTelegramId, subject, hash,
-                pdfPath.toString(), displayFileName);
+                pdfPath.toString(), sanitizeTitle(displayFileName));
         bookRequestRepository.save(request);
         return new RequestOutcome(true,
                 "✅ Заявка отправлена админу — после одобрения книга появится в поиске",
-                request, subject.getName());
+                request, subject.getName(), HttpStatus.CREATED);
     }
 
     /** Одобрение: заявка → books + связь с предметом. Извлечение запускается отдельно (фон). */
     @Transactional
     public Book approve(Long requestId) {
-        BookRequest request = bookRequestRepository.findById(requestId)
-                .orElseThrow(() -> new IllegalStateException("Заявка не найдена"));
+        BookRequest request = bookRequestRepository.lockById(requestId)
+                .orElseThrow(() -> new NoSuchElementException("Заявка не найдена"));
         if (request.getStatus() != BookRequest.Status.PENDING) {
-            throw new IllegalStateException("Заявка уже обработана");
+            throw new RequestConflict("Заявка уже обработана");
         }
+        corpus.lockUpload(request.getFileHash());
         request.setStatus(BookRequest.Status.APPROVED);
 
-        Book book = new Book(request.getTitle(), request.getPdfPath(), 0);
+        Book book = new Book(sanitizeTitle(request.getTitle()), request.getPdfPath(), 0);
         book.setFileHash(request.getFileHash());
         book.setAuthor(request.getAuthor());
         book.setUploadedBy(request.getUserTelegramId());
         bookRepository.save(book);
         bookSubjectRepository.save(new BookSubject(book, request.getSubject()));
+        jobs.enqueue(book.getId());
         return book;
-    }
-
-    /**
-     * Фоновое извлечение одобренной книги: страницы в pages (снимок текста),
-     * definition-кандидаты → термины + entries, оглавление → books.toc.
-     */
-    @Transactional
-    public ExtractionStats extractBook(Long bookId) {
-        Book book = bookRepository.findById(bookId)
-                .orElseThrow(() -> new IllegalStateException("Книга не найдена"));
-
-        PdfTextExtractor.BookText bookText;
-        try {
-            bookText = pdfTextExtractor.extract(new File(book.getPdfPath()));
-        } catch (IOException e) {
-            throw new IllegalStateException("Не удалось прочитать PDF: " + e.getMessage(), e);
-        }
-
-        List<Page> pages = new ArrayList<>();
-        int definitions = 0;
-        for (PdfTextExtractor.PageText pageText : bookText.pages()) {
-            if (pageText.isEmpty()) continue;
-            String cleaned = TextCleaner.clean(pageText.text());
-            pages.add(new Page(book, pageText.pageNumber(), cleaned));
-
-            for (DefinitionDetector.DefinitionCandidate candidate : definitionDetector.detect(cleaned, pageText.pageNumber())) {
-                Term term = findOrCreateTerm(candidate.term());
-                entryRepository.save(new Entry(term, book, pageText.pageNumber(),
-                        candidate.definition(), Entry.EntryType.DEFINITION, false));
-                definitions++;
-            }
-        }
-        pageRepository.saveAll(pages);
-
-        book.setTotalPages(bookText.totalPages());
-        try {
-            String toc = TocExtractor.extractToJson(new File(book.getPdfPath()));
-            if (toc != null) book.setToc(toc);
-        } catch (IOException e) {
-            log.warn("Не удалось извлечь оглавление «{}»: {}", book.getTitle(), e.getMessage());
-        }
-        bookRepository.save(book);
-
-        // новая книга могла добавить определения известных терминов — их LLM-кэш устарел
-        for (Term stale : termRepository.findTermsWithEntriesInBook(bookId)) {
-            stale.setSummary(null);
-        }
-
-        log.info("Извлечена книга «{}»: {} страниц, {} определений", book.getTitle(), pages.size(), definitions);
-        return new ExtractionStats(pages.size(), definitions, book.getToc() != null);
     }
 
     @Transactional
     public BookRequest reject(Long requestId, String comment) {
-        BookRequest request = bookRequestRepository.findById(requestId)
-                .orElseThrow(() -> new IllegalStateException("Заявка не найдена"));
+        BookRequest request = bookRequestRepository.lockById(requestId)
+                .orElseThrow(() -> new NoSuchElementException("Заявка не найдена"));
+        if (request.getStatus() != BookRequest.Status.PENDING) {
+            throw new RequestConflict("Заявка уже обработана");
+        }
         request.setStatus(BookRequest.Status.REJECTED);
         request.setAdminComment(comment);
         return request;
@@ -204,11 +168,16 @@ public class BookService {
         return bookRequestRepository.findByStatusOrderByIdAsc(BookRequest.Status.PENDING);
     }
 
-    private Term findOrCreateTerm(String displayForm) {
-        String base = TermNormalizer.normalize(displayForm);
-        final String normalized = base.isEmpty() ? displayForm.toLowerCase().trim() : base;
-        return termRepository.findByNormalizedForm(normalized)
-                .orElseGet(() -> termRepository.save(new Term(displayForm.trim(), normalized)));
+    @Transactional(readOnly = true)
+    public List<BookRequest> pendingRequests(int page, int size) {
+        return bookRequestRepository.findByStatusOrderByIdAsc(BookRequest.Status.PENDING, PageRequest.of(page, size));
+    }
+
+    private String sanitizeTitle(String title) {
+        if (title == null || title.isBlank()) return "book.pdf";
+        String clean = title.replaceAll("\\p{Cntrl}", "").strip();
+        return clean.isBlank() ? "book.pdf" : clean.substring(0, clean.offsetByCodePoints(0,
+                Math.min(255, clean.codePointCount(0, clean.length()))));
     }
 
     private static String sha256(Path file) throws IOException {

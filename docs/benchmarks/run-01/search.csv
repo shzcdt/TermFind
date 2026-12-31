@@ -1,0 +1,4 @@
+engine,samples,p50_ms,p95_ms,precision,recall
+legacy-scan,36,22844.903,24958.136,1.000,1.000
+postgres-gin,36,79.803,162.013,1.000,1.000
+lucene,36,66.582,155.982,1.000,1.000

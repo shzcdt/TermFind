@@ -1,0 +1,19 @@
+Limit  (cost=5110.32..5145.33 rows=300 width=812) (actual time=116.573..119.107 rows=300 loops=1)
+  Buffers: shared hit=3450
+  ->  Gather Merge  (cost=5110.32..8027.20 rows=25000 width=812) (actual time=116.573..119.089 rows=300 loops=1)
+        Workers Planned: 2
+        Workers Launched: 2
+        Buffers: shared hit=3450
+        ->  Sort  (cost=4110.30..4141.55 rows=12500 width=812) (actual time=114.250..114.256 rows=152 loops=3)
+              Sort Key: (ts_rank_cd(search_vector, '''давлен'''::tsquery)) DESC, book_id, page_number
+              Sort Method: top-N heapsort  Memory: 331kB
+              Buffers: shared hit=3450
+              Worker 0:  Sort Method: top-N heapsort  Memory: 330kB
+              Worker 1:  Sort Method: top-N heapsort  Memory: 331kB
+              ->  Parallel Seq Scan on pages p  (cost=0.00..3533.50 rows=12500 width=812) (actual time=0.016..109.984 rows=10000 loops=3)
+                    Filter: (search_vector @@ '''давлен'''::tsquery)
+                    Buffers: shared hit=3346
+Planning:
+  Buffers: shared hit=1
+Planning Time: 0.048 ms
+Execution Time: 119.169 ms

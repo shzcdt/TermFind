@@ -26,7 +26,7 @@ public class BookRequest {
     @Column(name = "file_hash", nullable = false)
     private String fileHash;
 
-    @Column(name = "pdf_path", nullable = false)
+    @Column(name = "pdf_path", length = 1024, nullable = false)
     private String pdfPath;
 
     @Column(name = "title")

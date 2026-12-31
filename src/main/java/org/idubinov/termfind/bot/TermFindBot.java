@@ -8,6 +8,9 @@ import org.idubinov.termfind.ai.SummaryService;
 import org.idubinov.termfind.ai.VisionService;
 import org.idubinov.termfind.service.AnswerFeedbackService;
 import org.idubinov.termfind.service.BookService;
+import org.idubinov.termfind.service.IndexingWorker;
+import org.idubinov.termfind.service.UploadStorage;
+import jakarta.annotation.PreDestroy;
 import org.idubinov.termfind.service.EntryService;
 import org.idubinov.termfind.service.FeedbackService;
 import org.idubinov.termfind.service.SearchService;
@@ -20,7 +23,6 @@ import org.idubinov.termfind.util.TocMapper;
 import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -65,7 +67,6 @@ public class TermFindBot extends TelegramLongPollingBot {
             "Не знаю такой команды. Просто пришли термин текстом или /help.";
     /** Telegram ограничивает скачивание файлов ботами 20 МБ. */
     private static final long MAX_PDF_BYTES = 20L * 1024 * 1024;
-    private static final Path UPLOADS_DIR = Path.of("uploads");
 
     private final BotConfig config;
     private final SearchService searchService;
@@ -74,6 +75,7 @@ public class TermFindBot extends TelegramLongPollingBot {
     private final UserService userService;
     private final SubjectService subjectService;
     private final BookService bookService;
+    private final UploadStorage uploads;
     private final FeedbackService feedbackService;
     private final WordService wordService;
     private final VisionService visionService;
@@ -87,8 +89,6 @@ public class TermFindBot extends TelegramLongPollingBot {
     private final ExecutorService aiExecutor = Executors.newFixedThreadPool(2);
     /** Индексация нового термина (сотни страниц) — вне потока polling. */
     private final ExecutorService indexingExecutor = Executors.newFixedThreadPool(2);
-    /** Извлечение одобренной книги (страницы + определения + TOC) — фон. */
-    private final ExecutorService extractionExecutor = Executors.newFixedThreadPool(2);
     /** chatId -> выбранный предмет в диалоге /upload. */
     private final Map<Long, Long> uploadSubjectPick = new ConcurrentHashMap<>();
     /** normalizedTerm -> true, пока идёт индексация (дедуп параллельных запросов). */
@@ -99,7 +99,7 @@ public class TermFindBot extends TelegramLongPollingBot {
     public TermFindBot(BotConfig config, SearchService searchService, EntryService entryService,
                        SummaryService summaryService, UserService userService, SubjectService subjectService,
                        BookService bookService, FeedbackService feedbackService, WordService wordService,
-                       VisionService visionService, AnswerFeedbackService answerFeedbackService) {
+                       VisionService visionService, AnswerFeedbackService answerFeedbackService, UploadStorage uploads) {
         this.config = config;
         this.searchService = searchService;
         this.entryService = entryService;
@@ -107,6 +107,7 @@ public class TermFindBot extends TelegramLongPollingBot {
         this.userService = userService;
         this.subjectService = subjectService;
         this.bookService = bookService;
+        this.uploads = uploads;
         this.feedbackService = feedbackService;
         this.wordService = wordService;
         this.visionService = visionService;
@@ -214,7 +215,6 @@ public class TermFindBot extends TelegramLongPollingBot {
                 .text("🔍 Ищу «" + term + "» по книгам… впервые это занимает до минуты").build());
         indexingExecutor.submit(() -> {
             try {
-                searchService.search(term);
                 presentSearch(viewerId, chatId, term);
             } catch (Exception e) {
                 log.error("Ошибка индексации термина «{}»", term, e);
@@ -228,13 +228,11 @@ public class TermFindBot extends TelegramLongPollingBot {
 
     /** Карточка + клавиатура по уже проиндексированному термину. */
     private void presentSearch(long viewerId, long chatId, String term) {
-        List<Entry> entries = searchService.search(term);
+        List<Entry> presentable = entryService.presentable(searchService.search(term));
         Optional<Term> termEntity = entryService.findTermByQuery(term);
         boolean finalized = termEntity.map(Term::isFinalized).orElse(false);
         Long termId = termEntity.map(Term::getId).orElse(null);
         String summary = termEntity.map(Term::getSummary).orElse(null);
-
-        List<Entry> presentable = entryService.presentable(term);
 
         InlineKeyboardMarkup keyboard = BotMessageFormatter.buildCardKeyboard(termId,
                 summaryService.isEnabled(), visionService.isEnabled(), presentable, 0);
@@ -350,21 +348,32 @@ public class TermFindBot extends TelegramLongPollingBot {
         executeSilently(SendMessage.builder().chatId(chatId)
                 .text("⏳ Проверяю файл… это займёт до минуты").build());
         aiExecutor.submit(() -> {
+            Path path = null;
+            boolean retained = false;
             try {
-                Files.createDirectories(UPLOADS_DIR);
                 var getFile = execute(new org.telegram.telegrambots.meta.api.methods.GetFile(document.getFileId()));
-                String safeName = document.getFileName() == null ? "book.pdf" : document.getFileName();
-                File pdf = downloadFile(getFile, UPLOADS_DIR.resolve(UUID.randomUUID() + "-" + safeName).toFile());
-
-                var outcome = bookService.createRequest(userId, subjectId, pdf.toPath(), safeName);
-                executeSilently(SendMessage.builder().chatId(chatId).text(outcome.message()).build());
-                if (outcome.ok()) {
-                    sendRequestToAdmin(outcome);
+                String displayName = document.getFileName() == null ? "book.pdf" : document.getFileName();
+                path = uploads.allocate();
+                try (var input = downloadFileAsStream(getFile)) {
+                    uploads.copy(input, path);
                 }
+
+                var outcome = bookService.createRequest(userId, subjectId, path, displayName);
+                retained = outcome.ok();
+                executeSilently(SendMessage.builder().chatId(chatId).text(outcome.message()).build());
+                if (retained) sendRequestToAdmin(outcome);
             } catch (Exception e) {
                 log.error("Ошибка обработки PDF от пользователя {}", userId, e);
                 executeSilently(SendMessage.builder().chatId(chatId)
                         .text("⚠️ Не удалось обработать файл, попробуй ещё раз").build());
+            } finally {
+                if (!retained && path != null) {
+                    try {
+                        Files.deleteIfExists(path);
+                    } catch (java.io.IOException e) {
+                        log.warn("Не удалось удалить временный PDF", e);
+                    }
+                }
             }
         });
     }
@@ -519,9 +528,6 @@ public class TermFindBot extends TelegramLongPollingBot {
             return;
         }
         boolean finalized = entryService.finalizeTerm(session.termId());
-        if (finalized) {
-            summaryService.invalidateCache(session.termId());
-        }
         answerCallback(callbackQuery.getId(), finalized ? "🔒 Термин финализирован" : "Не найдено");
         executeSilently(SendMessage.builder().chatId(chatId)
                 .text(finalized
@@ -644,7 +650,7 @@ public class TermFindBot extends TelegramLongPollingBot {
         org.idubinov.termfind.models.Book book;
         try {
             book = bookService.approve(requestId);
-        } catch (IllegalStateException e) {
+        } catch (BookService.RequestConflict | java.util.NoSuchElementException e) {
             answerCallback(callbackQuery.getId(), e.getMessage());
             return;
         }
@@ -653,23 +659,20 @@ public class TermFindBot extends TelegramLongPollingBot {
             editMessage(callbackQuery.getMessage().getMessageId(), callbackQuery.getMessage().getChatId(),
                     "⏳ Индексирую «" + book.getTitle() + "»…");
         }
-        extractionExecutor.submit(() -> {
-            try {
-                var stats = bookService.extractBook(book.getId());
-                if (callbackQuery.getMessage() != null) {
-                    editMessage(callbackQuery.getMessage().getMessageId(), callbackQuery.getMessage().getChatId(),
-                            "📖 «" + book.getTitle() + "» готова: " + stats.pages() + " стр., "
-                                    + stats.definitions() + " определений, оглавление: "
-                                    + (stats.tocFound() ? "есть" : "нет"));
-                }
-            } catch (Exception e) {
-                log.error("Ошибка индексации книги «{}»", book.getTitle(), e);
-                if (callbackQuery.getMessage() != null) {
-                    editMessage(callbackQuery.getMessage().getMessageId(), callbackQuery.getMessage().getChatId(),
-                            "⚠️ Ошибка индексации «" + book.getTitle() + "», см. логи");
-                }
-            }
-        });
+    }
+
+    @EventListener
+    public void onIndexingFinished(IndexingWorker.Finished event) {
+        if (config.adminId() == 0 || config.token() == null || config.token().isBlank()) return;
+        aiExecutor.submit(() -> executeSilently(SendMessage.builder().chatId(config.adminId())
+                .text("📖 «" + event.title() + "» готова: " + event.totalPages() + " стр. · задача #" + event.jobId())
+                .build()));
+    }
+
+    @PreDestroy
+    void shutdownExecutors() {
+        indexingExecutor.shutdownNow();
+        aiExecutor.shutdownNow();
     }
 
     private void handleRequestReject(CallbackQuery callbackQuery, long requestId) {
@@ -680,7 +683,7 @@ public class TermFindBot extends TelegramLongPollingBot {
                 editMessage(callbackQuery.getMessage().getMessageId(), callbackQuery.getMessage().getChatId(),
                         "❌ Заявка отклонена");
             }
-        } catch (IllegalStateException e) {
+        } catch (BookService.RequestConflict | java.util.NoSuchElementException e) {
             answerCallback(callbackQuery.getId(), e.getMessage());
         }
     }

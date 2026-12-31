@@ -39,7 +39,7 @@ public class FeedbackService {
      */
     @Transactional
     public VoteResult vote(long userTelegramId, long termId, boolean helpful) {
-        Term term = termRepository.findById(termId)
+        Term term = termRepository.lockById(termId)
                 .orElseThrow(() -> new NoSuchElementException("Термин не найден"));
         int oldNet = term.getUpvotes() - term.getDownvotes();
 

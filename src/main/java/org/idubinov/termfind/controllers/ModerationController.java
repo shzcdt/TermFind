@@ -1,48 +1,43 @@
 package org.idubinov.termfind.controllers;
 
-import org.idubinov.termfind.models.Entry;
+import io.swagger.v3.oas.annotations.security.SecurityRequirement;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Positive;
+import jakarta.validation.constraints.Size;
+import org.idubinov.termfind.api.SearchResponse.Occurrence;
 import org.idubinov.termfind.service.EntryService;
-import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.util.List;
-import java.util.Map;
+import java.util.NoSuchElementException;
 
 @RestController
 @RequestMapping("/api/moderation")
+@SecurityRequirement(name = "admin")
 public class ModerationController {
+    public record Pending(String term, int pending, List<Occurrence> results) {}
+    public record Approval(long id, boolean approved) {}
 
-    private final EntryService entryService;
+    private final EntryService entries;
 
-    @Autowired
-    public ModerationController(EntryService entryService) {
-        this.entryService = entryService;
+    public ModerationController(EntryService entries) {
+        this.entries = entries;
     }
 
     @GetMapping("/pending")
-    public Map<String, Object> pending(@RequestParam(name = "term") String term) {
-        List<Entry> entries = entryService.findNotApprovedEntriesByTerm(term);
-
-        return Map.of(
-                "term", term,
-                "pending", entries.size(),
-                "results", entries.stream().map(e -> Map.of(
-                        "id", e.getId(),
-                        "type", e.getType().name(),
-                        "page", e.getPageNumber(),
-                        "book", e.getBook().getTitle(),
-                        "text", e.getText()
-                )).toList()
-        );
+    public Pending pending(@RequestParam @NotBlank @Size(max = 200) String term) {
+        var items = entries.findNotApprovedEntriesByTerm(term).stream().map(Occurrence::from).toList();
+        return new Pending(term, items.size(), items);
     }
 
-
     @PostMapping("/approve/{id}")
-    public Map<String, Object> approve(@PathVariable Long id) {
-        boolean approved = entryService.approveEntry(id);
-        return Map.of(
-                "id", id,
-                "approved", approved
-        );
+    public Approval approve(@PathVariable @Positive long id) {
+        if (!entries.approveEntry(id)) {
+            if (entries.findEntryWithBook(id).isEmpty()) throw new NoSuchElementException("Occurrence not found");
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Term has been finalized");
+        }
+        return new Approval(id, true);
     }
 }

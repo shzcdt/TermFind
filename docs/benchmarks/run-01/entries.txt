@@ -1,0 +1,19 @@
+Sort  (cost=17.55..17.55 rows=2 width=1169) (actual time=0.014..0.014 rows=0 loops=1)
+  Sort Key: e.entry_type, e.page_number, e.id
+  Sort Method: quicksort  Memory: 25kB
+  Buffers: shared hit=2
+  ->  Nested Loop  (cost=0.43..17.54 rows=2 width=1169) (actual time=0.007..0.008 rows=0 loops=1)
+        Buffers: shared hit=2
+        ->  Nested Loop  (cost=0.29..16.33 rows=2 width=653) (actual time=0.007..0.007 rows=0 loops=1)
+              Buffers: shared hit=2
+              ->  Index Scan using terms_normalized_form_key on terms t  (cost=0.14..8.16 rows=1 width=8) (actual time=0.007..0.007 rows=0 loops=1)
+                    Index Cond: ((normalized_form)::text = 'тензор'::text)
+                    Buffers: shared hit=2
+              ->  Index Scan using uq_entries_occurrence on entries e  (cost=0.14..8.16 rows=1 width=653) (never executed)
+                    Index Cond: (term_id = t.id)
+        ->  Index Scan using books_pkey on books b  (cost=0.14..0.59 rows=1 width=524) (never executed)
+              Index Cond: (id = e.book_id)
+Planning:
+  Buffers: shared hit=58 read=6
+Planning Time: 0.423 ms
+Execution Time: 0.038 ms

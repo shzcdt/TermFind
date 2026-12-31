@@ -30,7 +30,7 @@ public class AnswerFeedbackService {
 
     @Transactional
     public VoteResult vote(long userTelegramId, long termId, AnswerFeedback.Kind kind, boolean helpful) {
-        Term term = termRepository.findById(termId)
+        Term term = termRepository.lockById(termId)
                 .orElseThrow(() -> new NoSuchElementException("Термин не найден"));
 
         String action;
